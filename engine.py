@@ -1475,9 +1475,11 @@ class MuseEngine:
         "function addEl(el, tid){"
         "  if(!el || seen.has(el)) return;"
         "  seen.add(el);"
-        "  if(el.closest('form, [class*=chat-user-bubble], [class*=\"group/msg\"]')) return;"
+        "  if(el.closest('form, [class*=chat-user-bubble]')) return;"
+        "  if(el.closest('[class*=\"group/msg\"]') && !el.closest('[class*=\"hatch-agent-bubble-bg\"]') && !/^hatch-chat-attachment-presentation-/i.test(tid || '')) return;"
         "  if(el.closest('[data-testid*=presentation-file]')) return;"
         "  var v = el.querySelector('video') || (el.tagName === 'VIDEO' ? el : null);"
+        "  if(v && v.closest('[class*=\"hatch-muse-charm-media\"]')) v = null;"
         "  var img = el.querySelector('img') || (el.tagName === 'IMG' ? el : null);"
         "  var isVid = (tid || '').includes('video') || !!v;"
         "  var primary = isVid ? (v || img) : (img || v);"
@@ -1504,7 +1506,12 @@ class MuseEngine:
         "document.querySelectorAll('[data-testid^=\"hatch-chat-attachment-presentation-\"]').forEach(function(a){ addEl(a, a.getAttribute('data-testid')); });"
         "document.querySelectorAll('div[class*=\"hatch-agent-bubble-bg\"] img, div[class*=\"hatch-agent-bubble-bg\"] video').forEach(function(m){"
         "  var s = m.currentSrc || m.src || '';"
-        "  if(s && !s.includes('avatar') && !s.includes('emoji')) addEl(m.parentElement || m, 'agent-media');"
+        "  if(!s || /avatar|emoji|charm|mascot|loading|spinner/i.test(s)) return;"
+        "  if(m.closest('[class*=\"hatch-muse-charm-media\"], [class*=\"charm-media\"], [class*=\"mascot\"]')) return;"
+        "  if(m.tagName === 'VIDEO' && !m.closest('[data-testid^=\"hatch-chat-attachment-presentation-\"]')){"
+        "    if(m.loop || (m.videoWidth === 480 && m.videoHeight === 480)) return;"
+        "  }"
+        "  addEl(m.parentElement || m, 'agent-media');"
         "});"
         "return JSON.stringify(list);"
         "})()"
@@ -2783,14 +2790,14 @@ class MuseEngine:
     _COMPOSER_ROOTS_JS = """
         function __composerRoots(){
             var ov = document.querySelector('[data-testid="hatch-composer-placeholder-overlay"]');
-            var legacy = ov ? (ov.closest('form') || ov.parentElement.parentElement.parentElement) : null;
+            var legacy = ov ? ov.closest('form') : null;
             if (legacy) return [legacy];
             var ta = document.querySelector('textarea');
             if (!ta) return [];
             var form = ta.closest('form');
             if (form) return [form];
             var out = [], el = ta.parentElement;
-            for (var i = 0; i < 4 && el && el !== document.body; i++) { out.push(el); el = el.parentElement; }
+            for (var i = 0; i < 6 && el && el !== document.body; i++) { out.push(el); el = el.parentElement; }
             return out;
         }
     """
@@ -3072,6 +3079,12 @@ class MuseEngine:
                 except Exception:  # noqa: BLE001
                     self._debug_dump("extract-fail")
 
+                if data and self._is_ignored_mascot_video(att, data, expect):
+                    log.warning("命中的附件是 Muse 吉祥物/加载动画，忽略并继续等待真正视频: %s", selected_src[:80])
+                    baseline_sources |= {att.get(k) for k in ("src", "vSrc", "iSrc") if att.get(k)}
+                    time.sleep(0.2)
+                    continue
+
                 if data and hashlib.sha256(data).hexdigest() in upload_hashes:
                     log.warning("命中的附件是本次上传的参考素材，忽略并继续等待: %s", selected_src[:80])
                     baseline_sources |= {att.get(k) for k in ("src", "vSrc", "iSrc") if att.get(k)}
@@ -3096,7 +3109,14 @@ class MuseEngine:
                 if not path:
                     raise MuseGenerationError("已生成但未能取回文件")
                 with open(path, "rb") as f:
-                    digest = hashlib.sha256(f.read()).hexdigest()
+                    raw_dl = f.read()
+                digest = hashlib.sha256(raw_dl).hexdigest()
+                if self._is_ignored_mascot_video(att, raw_dl, expect):
+                    os.remove(path)
+                    log.warning("下载到的文件是 Muse 吉祥物/加载动画，忽略并继续等待真正视频")
+                    baseline_sources |= {att.get(k) for k in ("src", "vSrc", "iSrc") if att.get(k)}
+                    time.sleep(0.2)
+                    continue
                 if digest in upload_hashes:
                     os.remove(path)
                     log.warning("下载到的文件是本次上传的参考素材，忽略并继续等待")
@@ -3120,6 +3140,20 @@ class MuseEngine:
                 if att.get("viewer"):
                     self._close_viewer()
         raise MuseGenerationError("页面只返回了本次上传的参考素材，未出现新的生成结果")
+
+    _MASCOT_VIDEO_SHA256 = frozenset({
+        "57cd7a2dda006f71b9ea35832e62137c02a857e855c9b89407345f20866742b6",
+    })
+
+    @classmethod
+    def _is_ignored_mascot_video(cls, att: dict, data: bytes, expect: str) -> bool:
+        if expect != "video" or not data:
+            return False
+        if hashlib.sha256(data).hexdigest() in cls._MASCOT_VIDEO_SHA256:
+            return True
+        if att.get("tid") == "agent-media" and att.get("w") == 480 and att.get("h") == 480 and len(data) < 250_000:
+            return True
+        return False
 
     @staticmethod
     def _pick_ext(mime: str, url: str, expect: str) -> str:
